@@ -23,6 +23,7 @@ namespace LeigodAutoPause {
  public class Activation { public string originalMetadata; public string previousBundle; public string releaseId; }
  public class LaunchTrial { public string startedAt; public string releaseId; public string fingerprint; }
  public class MaintenanceSettings { public int schema; public bool autoRepair=true; public bool autoUpdate=true; public string feedUrl; }
+ public class RepairNotice { public string key; public string notifiedAt; }
  static partial class Program {
   static bool MaintenanceEnabled=true;
   static bool MaintenanceNotices=true;
@@ -105,7 +106,26 @@ namespace LeigodAutoPause {
     File.WriteAllText(StateFile(root),Json.Serialize(previous),new UTF8Encoding(false));RecordActivation(root,InstalledBundle(root),mount.Original);ActivateMaintenance(root,cached);if(MakeShortcuts)Shortcut(root);Status(root,"install-deferred","自动适配已排队；正常退出雷神后重新挂载并执行功能自检。");
    });
   }
-  static void Alert(string message){if(!MaintenanceNotices)return;try{using(var icon=new NotifyIcon{Icon=SystemIcons.Warning,Text="雷神自动暂停维护",Visible=true}){icon.ShowBalloonTip(6000,"雷神自动暂停需要留意",message,ToolTipIcon.Warning);for(int i=0;i<60;i++){Application.DoEvents();Thread.Sleep(100);}}}catch{}}
+  const string DeferredRepairMessage="检测到插件需要修复，自动暂停可能尚未生效。请在方便时从雷神菜单选择“退出”，完整退出客户端（缩到托盘不算退出）。后台会自动修复，之后请从桌面“雷神自动暂停”入口重新启动；修复前请留意计费状态。";
+  static void Alert(string message,string title="雷神自动暂停需要留意"){if(!MaintenanceNotices)return;try{using(var icon=new NotifyIcon{Icon=SystemIcons.Warning,Text="雷神自动暂停维护",Visible=true}){icon.ShowBalloonTip(6000,title,message,ToolTipIcon.Warning);for(int i=0;i<60;i++){Application.DoEvents();Thread.Sleep(100);}}}catch{}}
+  static string RepairNoticeFile(string root){return Path.Combine(CacheHome(root),"repair-notice.json");}
+  static bool MarkRepairNotice(string root,string key,ref string sessionKey){
+   if(sessionKey==key)return false;
+   sessionKey=key;
+   try{
+    string file=RepairNoticeFile(root);
+    if(File.Exists(file)){
+     try{var previous=Json.Deserialize<RepairNotice>(File.ReadAllText(file));if(previous!=null&&previous.key==key)return false;}catch{}
+    }
+    EnsureHome(root);
+    AtomicWrite(file,Encoding.UTF8.GetBytes(Json.Serialize(new RepairNotice{key=key,notifiedAt=DateTime.UtcNow.ToString("o")})));
+   }catch{} // Notification persistence must not interrupt automatic repair.
+   return true;
+  }
+  static void ClearRepairNotice(string root,ref string sessionKey){
+   sessionKey="";
+   try{string file=RepairNoticeFile(root);if(File.Exists(file))File.Delete(file);}catch{}
+  }
   static string AdaptationKey(string root,string folder){return Hash(Path.Combine(folder,"release.json"))+":"+Profile(root).fingerprint;}
   static bool Quarantined(string root,string folder){try{return File.ReadAllText(Path.Combine(CacheHome(root),"quarantined.txt")).Trim()==AdaptationKey(root,folder);}catch{return false;}}
   static void RecordActivation(string root,string previous,byte[] original){if(!MaintenanceEnabled)return;EnsureHome(root);var record=new Activation{originalMetadata=Convert.ToBase64String(original),previousBundle=previous,releaseId=Hash(Path.Combine(Base,"release.json"))};AtomicWrite(Path.Combine(CacheHome(root),"activation.json"),Encoding.UTF8.GetBytes(Json.Serialize(record)));}
@@ -124,7 +144,7 @@ namespace LeigodAutoPause {
   static void Watch(string root){
    InWatch=true;
    string next=null;using(var mutex=new Mutex(false,MutexName(root))){bool owned=false;try{try{owned=mutex.WaitOne(0);}catch(AbandonedMutexException){owned=true;}if(!owned)return;
-    string lastNotice="",lastStamp="";DateTime lastOnline=DateTime.MinValue,clientSeen=DateTime.MinValue,lastClientCheck=DateTime.MinValue;bool validated=false;Exception compatibilityError=null;while(!File.Exists(Path.Combine(CacheHome(root),"disabled"))){
+    string lastNotice="",lastRepairNotice="",lastStamp="";DateTime lastOnline=DateTime.MinValue,clientSeen=DateTime.MinValue,lastClientCheck=DateTime.MinValue;bool validated=false;Exception compatibilityError=null;while(!File.Exists(Path.Combine(CacheHome(root),"disabled"))){
      string active=ActiveBundle(root);if(active!=null&&!Same(active,Base)){VerifyBundle(active);next=active;break;}
      try{
       var settings=Settings(root);if(settings.autoUpdate&&!String.IsNullOrWhiteSpace(settings.feedUrl)&&DateTime.UtcNow-lastOnline>TimeSpan.FromHours(6)){lastOnline=DateTime.UtcNow;CheckUpdates(root);}
@@ -133,8 +153,13 @@ namespace LeigodAutoPause {
       var state=LoadState(root);if(state!=null&&state.Version=="uninstalled"){DisableMaintenance(root);break;}
       if(!IsRoot(root)){Status(root,"waiting-client","等待雷神安装或更新完成。");}
       else{
-       try{string stamp=ClientStamp(root);if(stamp!=lastStamp||DateTime.UtcNow-lastClientCheck>TimeSpan.FromMinutes(5)){try{ValidateClient(root);compatibilityError=null;}catch(Exception error){compatibilityError=error;}lastStamp=stamp;lastClientCheck=DateTime.UtcNow;}if(compatibilityError!=null)throw compatibilityError;if(settings.autoRepair&&NeedsRepair(root)){if(ClientRunning(root)){Status(root,"deferred","插件需要安装或修复；退出雷神后自动处理，当前不会重启客户端。");}else{Status(root,"repairing","检测到文件变化，正在修复插件。");Install(root,false);Status(root,"repaired","插件已自动修复，下次启动雷神即可使用。");}}
+       try{string stamp=ClientStamp(root);if(stamp!=lastStamp||DateTime.UtcNow-lastClientCheck>TimeSpan.FromMinutes(5)){try{ValidateClient(root);compatibilityError=null;}catch(Exception error){compatibilityError=error;}lastStamp=stamp;lastClientCheck=DateTime.UtcNow;}if(compatibilityError!=null)throw compatibilityError;if(settings.autoRepair&&NeedsRepair(root)){if(ClientRunning(root)){
+        Status(root,"deferred",DeferredRepairMessage);
+        string noticeKey=Hash(Encoding.UTF8.GetBytes(ToolVersion+"|"+stamp));
+        if(MaintenanceNotices&&MarkRepairNotice(root,noticeKey,ref lastRepairNotice))Alert(DeferredRepairMessage,"自动暂停等待修复");
+       }else{Status(root,"repairing","检测到文件变化，正在修复插件。");Install(root,false);ClearRepairNotice(root,ref lastRepairNotice);Status(root,"repaired","插件已自动修复，下次启动雷神即可使用。");}}
        else{
+        ClearRepairNotice(root,ref lastRepairNotice);
         Status(root,settings.autoRepair?"ready":"repair-disabled",settings.autoRepair?(String.IsNullOrWhiteSpace(settings.feedUrl)?"本地自动修复已开启；尚未配置联网更新源。":"本地自动修复已开启，定期检查签名更新包。"):"自动修复已关闭。");
         if(ClientRunning(root)){if(clientSeen==DateTime.MinValue)clientSeen=DateTime.UtcNow;if(Healthy(root)){validated=true;RecordCompatible(root);};if(!validated&&DateTime.UtcNow-clientSeen>TimeSpan.FromSeconds(90)){File.WriteAllText(Path.Combine(CacheHome(root),"quarantined.txt"),AdaptationKey(root,Base));File.WriteAllText(Path.Combine(CacheHome(root),"rollback-pending"),"health-check");Alert("插件未通过启动自检。退出雷神后自动回退，请留意当前计费状态。");}}
         else{clientSeen=DateTime.MinValue;validated=false;}

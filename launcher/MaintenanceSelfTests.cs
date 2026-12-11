@@ -27,6 +27,37 @@ namespace LeigodAutoPause {
    test("default-public-feed",()=>{if(Settings(fixture).feedUrl!=DefaultFeedUrl)throw new Exception("Default feed missing.");});
    test("blank-feed-remains-disabled",()=>{SaveSettings(fixture,new MaintenanceSettings{feedUrl="",autoUpdate=false});var s=Settings(fixture);if(s.feedUrl!=""||s.autoUpdate)throw new Exception("Explicit opt-out overridden.");});
    test("no-feed-explicit",()=>{if(!CheckUpdates(fixture).Contains("尚未配置"))throw new Exception("Missing no-feed status.");});
+   test("repair-notice-once-per-incident",()=>{
+    string session="";
+    if(!MarkRepairNotice(fixture,"repair-a",ref session))throw new Exception("First repair notice missing.");
+    for(int i=0;i<10;i++)if(MarkRepairNotice(fixture,"repair-a",ref session))throw new Exception("Repeated scan would show another notice.");
+   });
+   test("repair-notice-survives-watcher-restart",()=>{
+    string session="";
+    if(MarkRepairNotice(fixture,"repair-a",ref session))throw new Exception("Watcher restart would repeat the same notice.");
+   });
+   test("repair-notice-for-new-client-change",()=>{
+    string session="repair-a";
+    if(!MarkRepairNotice(fixture,"repair-b",ref session))throw new Exception("Changed client did not receive a new notice.");
+   });
+   test("repair-notice-resets-after-recovery",()=>{
+    string session="repair-b";
+    ClearRepairNotice(fixture,ref session);
+    if(session!=""||File.Exists(RepairNoticeFile(fixture)))throw new Exception("Recovered state retained its notice marker.");
+    if(!MarkRepairNotice(fixture,"repair-b",ref session))throw new Exception("A later repair incident would be suppressed.");
+   });
+   test("repair-notice-recovers-from-invalid-marker",()=>{
+    File.WriteAllText(RepairNoticeFile(fixture),"invalid-json");string session="";
+    if(!MarkRepairNotice(fixture,"repair-c",ref session))throw new Exception("Corrupt notice marker suppressed notification.");
+    if(Json.Deserialize<RepairNotice>(File.ReadAllText(RepairNoticeFile(fixture))).key!="repair-c")throw new Exception("Corrupt notice marker was not replaced.");
+   });
+   test("repair-notice-cache-failure-is-nonfatal",()=>{
+    string root=Path.Combine(fixture,"notice-cache-failure"),session="";
+    EnsureHome(root);Directory.CreateDirectory(RepairNoticeFile(root));
+    if(!MarkRepairNotice(root,"repair-d",ref session))throw new Exception("Cache failure suppressed first notice.");
+    if(MarkRepairNotice(root,"repair-d",ref session))throw new Exception("Cache failure caused repeated notices.");
+    ClearRepairNotice(root,ref session);
+   });
    test("GitHub-asset-redirect",()=>{if(!AllowedRedirect(new Uri("https://github.com/owner/repo/releases/download/v1/file.zip"),new Uri("https://release-assets.githubusercontent.com/test")))throw new Exception("GitHub CDN rejected.");});
    test("same-host-redirect",()=>{if(!AllowedRedirect(new Uri("https://updates.example/a"),new Uri("https://updates.example/b")))throw new Exception("Same-host redirect rejected.");});
    test("foreign-host-redirect-rejected",()=>{if(AllowedRedirect(new Uri("https://updates.example/a"),new Uri("https://untrusted.example/b")))throw new Exception("Foreign redirect accepted.");});
