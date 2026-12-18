@@ -84,13 +84,17 @@ namespace LeigodAutoPause {
   static void InstallCore(string input,bool launch){
    string root=Normalize(input);ValidateClient(root);Manifest();if(Quarantined(root,Base))throw new Exception("本客户端上的自检已失败，等待文件变化或新版工具。");string previousBundle=InstalledBundle(root);
    var mount=DiscoverMount(root);var profile=Profile(root);string package=mount.PackagePath;byte[] original=mount.Original,beforeMetadata=File.ReadAllBytes(package);
-   string cached=MaintenanceEnabled?CacheBundle(root):null;StopClient(root);string dir=PluginDir(root);RejectLink(dir);Directory.CreateDirectory(dir);
+   string cached=MaintenanceEnabled?CacheBundle(root):null;
+   if(InWatch||AutomaticInstall){if(ClientRunning(root)||Process.GetProcessesByName("TslGame").Length>0)throw new ClientRestartedException();}
+   else StopClient(root);
+   string dir=PluginDir(root);RejectLink(dir);Directory.CreateDirectory(dir);
    var release=VerifyBundle(Base);var rollback=new Dictionary<string,byte[]>();
    var targets=release.files.Select(f=>Within(dir,f.path)).Concat(new[]{Path.Combine(dir,"release.json"),Path.Combine(dir,"release.sig"),Path.Combine(dir,"client-profile.json"),StateFile(root)}).ToArray();
    foreach(string target in targets)rollback[target]=File.Exists(target)?File.ReadAllBytes(target):null;
    var state=new State{Root=root,OriginalPackage=Convert.ToBase64String(original),OriginalHash=mount.OriginalHash,Version=ToolVersion,PackageRelative=profile.packageRelative,NativeRelative=profile.nativeRelative,Fingerprint=profile.fingerprint};
    try{
     foreach(var f in release.files)CopyChecked(Within(Base,f.path),Within(dir,f.path));foreach(string name in new[]{"release.json","release.sig"})CopyChecked(Path.Combine(Base,name),Path.Combine(dir,name));WriteProfile(root,profile);
+    if((InWatch||AutomaticInstall)&&ClientRunning(root))throw new ClientRestartedException();
     var meta=Json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(original));meta["main"]=Path.Combine(dir,@"plugin\bootstrap.cjs");byte[] bytes=new UTF8Encoding(false).GetBytes(Json.Serialize(meta));AtomicWrite(package,bytes);state.MetadataHash=Hash(bytes);File.WriteAllText(StateFile(root),Json.Serialize(state),new UTF8Encoding(false));
     if(ProfileChanged(root))throw new Exception("安装期间客户端文件变化，本次挂载已撤回。");
    }catch{AtomicWrite(package,beforeMetadata);foreach(var f in rollback){try{if(f.Value==null){if(File.Exists(f.Key))File.Delete(f.Key);}else AtomicWrite(f.Key,f.Value);}catch{}}if(launch)Launch(root);throw;}

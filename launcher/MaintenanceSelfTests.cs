@@ -27,6 +27,26 @@ namespace LeigodAutoPause {
    test("default-public-feed",()=>{if(Settings(fixture).feedUrl!=DefaultFeedUrl)throw new Exception("Default feed missing.");});
    test("blank-feed-remains-disabled",()=>{SaveSettings(fixture,new MaintenanceSettings{feedUrl="",autoUpdate=false});var s=Settings(fixture);if(s.feedUrl!=""||s.autoUpdate)throw new Exception("Explicit opt-out overridden.");});
    test("no-feed-explicit",()=>{if(!CheckUpdates(fixture).Contains("尚未配置"))throw new Exception("Missing no-feed status.");});
+   test("normal-maintenance-cadence",()=>{
+    int ticks=0;
+    WaitForMaintenance(false,()=>false,()=>true,()=>{},()=>ticks++);
+    if(ticks!=15)throw new Exception("Normal cadence changed.");
+   });
+   test("repair-wakes-after-last-client-exit",()=>{
+    int clients=3,ticks=0;
+    WaitForMaintenance(true,()=>false,()=>clients>0,()=>clients--,()=>ticks++);
+    if(clients!=0||ticks!=0)throw new Exception("Missed exit.");
+   });
+   test("repair-exit-handle-fallback",()=>{
+    int ticks=0;
+    WaitForMaintenance(true,()=>false,()=>ticks==0,()=>{throw new InvalidOperationException();},()=>ticks++);
+    if(ticks!=1)throw new Exception("Expected a single fallback wait.");
+   });
+   test("repair-wait-cancellable",()=>{
+    int polls=0;
+    WaitForMaintenance(true,()=>polls==2,()=>true,()=>polls++,()=>{});
+    if(polls!=2)throw new Exception("Stop ignored.");
+   });
    test("repair-notice-once-per-incident",()=>{
     string session="";
     if(!MarkRepairNotice(fixture,"repair-a",ref session))throw new Exception("First repair notice missing.");
