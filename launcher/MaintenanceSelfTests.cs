@@ -27,6 +27,59 @@ namespace LeigodAutoPause {
    test("default-public-feed",()=>{if(Settings(fixture).feedUrl!=DefaultFeedUrl)throw new Exception("Default feed missing.");});
    test("blank-feed-remains-disabled",()=>{SaveSettings(fixture,new MaintenanceSettings{feedUrl="",autoUpdate=false});var s=Settings(fixture);if(s.feedUrl!=""||s.autoUpdate)throw new Exception("Explicit opt-out overridden.");});
    test("no-feed-explicit",()=>{if(!CheckUpdates(fixture).Contains("尚未配置"))throw new Exception("Missing no-feed status.");});
+   test("launch-trial-does-not-quarantine-updated-client",()=>{
+    var trial=new LaunchTrial{fingerprint="old"};
+    if(SameLaunchTarget(trial,"new",false)||SameLaunchTarget(trial,"old",true)||!SameLaunchTarget(trial,"old",false))
+     throw new Exception("Launch trial must match an intact target.");
+   });
+   test("startup-repair-only-after-upgrade",()=>{
+    var age=TimeSpan.FromSeconds(12);
+    if(!StartupUpdate("11.3.3.5","11.3.3.6",age,false,false))throw new Exception("Startup update missed.");
+    foreach(var old in new[]{"11.3.3.6","11.3.3.7","unknown",null})
+     if(StartupUpdate(old,"11.3.3.6",age,false,false))throw new Exception("Unexpected restart offer.");
+   });
+   test("startup-repair-skips-running-game-or-healthy-client",()=>{
+    if(StartupUpdate("1.0","1.1",TimeSpan.Zero,true,false)||StartupUpdate("1.0","1.1",TimeSpan.Zero,false,true))
+     throw new Exception("Client in use.");
+   });
+   test("startup-repair-bounded-window",()=>{
+    foreach(var seconds in new[]{-1,90,600})
+     if(StartupUpdate("1.0","1.1",TimeSpan.FromSeconds(seconds),false,false))throw new Exception("Stale startup.");
+   });
+   test("restart-requires-consent-and-current-window",()=>{
+    int attempts=0;
+    Func<bool> close=()=>{attempts++;return true;};
+    if(RestartApproved(false,true,close)||RestartApproved(true,false,close)||attempts!=0)
+     throw new Exception("Unexpected close request.");
+    if(!RestartApproved(true,true,close)||attempts!=1||RestartApproved(true,true,()=>false))
+     throw new Exception("Close request result ignored.");
+   });
+   test("unchanged-files-skip-repeated-checks",()=>{
+    var scan=new RepairScan();int checks=0;var now=DateTime.UtcNow;
+    for(int i=0;i<20;i++)scan.Needed("same",now.AddSeconds(i*15),()=>{checks++;return false;});
+    if(checks!=1||!scan.Needed("same",now.AddMinutes(5),()=>true))throw new Exception("Unexpected verification cadence.");
+   });
+   test("file-changes-trigger-fresh-check",()=>{
+    string file=Path.Combine(fixture,"snapshot.txt");
+    var files=new[]{file};var scan=new RepairScan();var now=DateTime.UtcNow;
+    File.WriteAllText(file,"one");
+    scan.Needed(FileSnapshot(files),now,()=>false);
+    File.SetLastWriteTimeUtc(file,now.AddMinutes(-1));
+    if(!scan.Needed(FileSnapshot(files),now,()=>true))throw new Exception("Timestamp change missed.");
+    File.Delete(file);
+    if(scan.Needed(FileSnapshot(files),now,()=>false))throw new Exception("Deletion missed.");
+   });
+   test("game-skips-inspection-and-rechecks-after-exit",()=>{
+    var scan=new RepairScan();var now=DateTime.UtcNow;
+    scan.Needed("same",now,()=>false);
+    for(int i=0;i<40;i++)if(!DeferGameMaintenance(true,scan))throw new Exception("Game not protected.");
+    if(DeferGameMaintenance(false,scan)||!scan.Needed("same",now,()=>true))throw new Exception("Missing post-game check.");
+   });
+   test("failed-inspection-never-cached",()=>{
+    var scan=new RepairScan();var now=DateTime.UtcNow;
+    rejected(()=>scan.Needed("same",now,()=>{throw new IOException("busy");}),"busy");
+    if(!scan.Needed("same",now,()=>true))throw new Exception("Transient error cached.");
+   });
    test("normal-maintenance-cadence",()=>{
     int ticks=0;
     WaitForMaintenance(false,()=>false,()=>true,()=>{},()=>ticks++);

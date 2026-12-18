@@ -135,7 +135,16 @@ namespace LeigodAutoPause {
   static void RecordCompatible(string root){var profile=File.ReadAllBytes(Path.Combine(PluginDir(root),"client-profile.json"));var info=Json.Deserialize<ClientProfile>(Encoding.UTF8.GetString(profile));string folder=Path.Combine(CacheHome(root),"compatible");Directory.CreateDirectory(folder);AtomicWrite(Path.Combine(folder,Hash(Path.Combine(Base,"release.json"))+"-"+info.fingerprint+".json"),profile);AtomicWrite(Path.Combine(CacheHome(root),"last-compatible-profile.json"),profile);}
   static bool PriorProved(string root,string folder,Release release){if(Quarantined(root,folder))return false;if(release.compatibilityMode!="capability")return ReleaseMatches(root,release.clientVersion,release.asarSha256,release.nativeSha256,release.nativePath,release.rendererSha256);return File.Exists(Path.Combine(CacheHome(root),"compatible",Hash(Path.Combine(folder,"release.json"))+"-"+Profile(root).fingerprint+".json"));}
   static bool TrialFailed(LaunchTrial trial,PluginHealth health,bool running,DateTimeOffset now){if(health!=null&&health.healthy&&health.releaseId==trial.releaseId&&health.fingerprint==trial.fingerprint&&DateTimeOffset.Parse(health.updatedAt)>=DateTimeOffset.Parse(trial.startedAt))return false;return !running&&now-DateTimeOffset.Parse(trial.startedAt)>TimeSpan.FromSeconds(90);}
-  static void CheckLaunchTrial(string root){string file=Path.Combine(CacheHome(root),"launch-trial.json");if(!File.Exists(file))return;var trial=Json.Deserialize<LaunchTrial>(File.ReadAllText(file));if(trial.releaseId!=Hash(Path.Combine(Base,"release.json"))){File.Delete(file);return;}PluginHealth h=null;try{h=Json.Deserialize<PluginHealth>(File.ReadAllText(Path.Combine(PluginDir(root),"plugin-health.json")));}catch{}if(h!=null&&h.healthy&&h.releaseId==trial.releaseId&&h.fingerprint==trial.fingerprint&&DateTimeOffset.Parse(h.updatedAt)>=DateTimeOffset.Parse(trial.startedAt)){File.Delete(file);return;}if(TrialFailed(trial,h,ClientRunning(root),DateTimeOffset.UtcNow)){File.WriteAllText(Path.Combine(CacheHome(root),"quarantined.txt"),AdaptationKey(root,Base));File.WriteAllText(Path.Combine(CacheHome(root),"rollback-pending"),"launch-failed");File.Delete(file);Alert("插件加载后客户端未通过启动检查，正在撤回本次挂载。");}}
+  static bool SameLaunchTarget(LaunchTrial trial,string fingerprint,bool repairNeeded){
+   return !repairNeeded && !String.IsNullOrEmpty(fingerprint) && trial.fingerprint==fingerprint;
+  }
+  static void CheckLaunchTrial(string root){string file=Path.Combine(CacheHome(root),"launch-trial.json");if(!File.Exists(file))return;var trial=Json.Deserialize<LaunchTrial>(File.ReadAllText(file));if(trial.releaseId!=Hash(Path.Combine(Base,"release.json"))){File.Delete(file);return;}PluginHealth h=null;try{h=Json.Deserialize<PluginHealth>(File.ReadAllText(Path.Combine(PluginDir(root),"plugin-health.json")));}catch{}if(h!=null&&h.healthy&&h.releaseId==trial.releaseId&&h.fingerprint==trial.fingerprint&&DateTimeOffset.Parse(h.updatedAt)>=DateTimeOffset.Parse(trial.startedAt)){File.Delete(file);return;}if(TrialFailed(trial,h,ClientRunning(root),DateTimeOffset.UtcNow)){
+    // An updater can replace the client between the launcher and its first heartbeat.
+    if(!IsRoot(root))return;
+    try{
+     if(!SameLaunchTarget(trial,Profile(root).fingerprint,NeedsRepair(root))){File.Delete(file);return;}
+    }catch{return;}
+    File.WriteAllText(Path.Combine(CacheHome(root),"quarantined.txt"),AdaptationKey(root,Base));File.WriteAllText(Path.Combine(CacheHome(root),"rollback-pending"),"launch-failed");File.Delete(file);Alert("插件加载后客户端未通过启动检查，正在撤回本次挂载。");}}
   static void RollbackActivation(string root){
    var record=Json.Deserialize<Activation>(File.ReadAllText(Path.Combine(CacheHome(root),"activation.json")));if(record.releaseId!=Hash(Path.Combine(Base,"release.json")))throw new Exception("回退记录与当前更新包不同。");
    if(!String.IsNullOrEmpty(record.previousBundle)&&!Same(record.previousBundle,Base)){var previous=VerifyBundle(record.previousBundle);if(PriorProved(root,record.previousBundle,previous)){using(var p=Process.Start(new ProcessStartInfo(Path.Combine(record.previousBundle,"雷神自动暂停.exe"),"--install --automatic-update --no-launch --quiet --path \""+root+"\""+(MakeShortcuts?"":" --no-shortcut")){UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden})){if(!p.WaitForExit(30000)||p.ExitCode!=0)throw new Exception("旧更新包回退未完成。");}return;}}
@@ -177,9 +186,20 @@ namespace LeigodAutoPause {
   }
   static void Watch(string root){
    InWatch=true;
+   var scan=new RepairScan();
+   bool waitingForGame=false;
    string next=null;using(var mutex=new Mutex(false,MutexName(root))){bool owned=false;try{try{owned=mutex.WaitOne(0);}catch(AbandonedMutexException){owned=true;}if(!owned)return;
     string lastNotice="",lastRepairNotice="",lastStamp="";DateTime lastOnline=DateTime.MinValue,clientSeen=DateTime.MinValue,lastClientCheck=DateTime.MinValue;bool validated=false;Exception compatibilityError=null;while(!File.Exists(Path.Combine(CacheHome(root),"disabled"))){
      bool deferred=false;
+     if(DeferGameMaintenance(Process.GetProcessesByName("TslGame").Length>0,scan)){
+      clientSeen=DateTime.MinValue;
+      validated=false;
+      if(!waitingForGame)Status(root,"waiting-game","PUBG 运行中，退出游戏后继续检查修复和更新。");
+      waitingForGame=true;
+      WaitForMaintenance(false,()=>File.Exists(Path.Combine(CacheHome(root),"disabled")),null,null,()=>Thread.Sleep(1000));
+      continue;
+     }
+     waitingForGame=false;
      string active=ActiveBundle(root);if(active!=null&&!Same(active,Base)){VerifyBundle(active);next=active;break;}
      try{
       var settings=Settings(root);if(settings.autoUpdate&&!String.IsNullOrWhiteSpace(settings.feedUrl)&&DateTime.UtcNow-lastOnline>TimeSpan.FromHours(6)){lastOnline=DateTime.UtcNow;CheckUpdates(root);}
@@ -188,23 +208,45 @@ namespace LeigodAutoPause {
       var state=LoadState(root);if(state!=null&&state.Version=="uninstalled"){DisableMaintenance(root);break;}
       if(!IsRoot(root)){Status(root,"waiting-client","等待雷神安装或更新完成。");}
       else{
-       try{string stamp=ClientStamp(root);if(stamp!=lastStamp||DateTime.UtcNow-lastClientCheck>TimeSpan.FromMinutes(5)){try{ValidateClient(root);compatibilityError=null;}catch(Exception error){compatibilityError=error;}lastStamp=stamp;lastClientCheck=DateTime.UtcNow;}if(compatibilityError!=null)throw compatibilityError;if(settings.autoRepair&&NeedsRepair(root)){if(Process.GetProcessesByName("TslGame").Length>0&&!ClientRunning(root)){
+       try{string stamp=ClientStamp(root);if(stamp!=lastStamp){validated=false;clientSeen=DateTime.MinValue;}if(compatibilityError!=null||stamp!=lastStamp||DateTime.UtcNow-lastClientCheck>TimeSpan.FromMinutes(5)){try{ValidateClient(root);compatibilityError=null;}catch(Exception error){compatibilityError=error;}lastStamp=stamp;lastClientCheck=DateTime.UtcNow;}if(compatibilityError!=null)throw compatibilityError;if(settings.autoRepair&&scan.Needed(MaintenanceSnapshot(root,stamp),DateTime.UtcNow,()=>NeedsRepair(root))){if(Process.GetProcessesByName("TslGame").Length>0&&!ClientRunning(root)){
         Status(root,"waiting-game","等待游戏退出后自动修复。");
-       }else if(ClientRunning(root)){
+       }else if(File.Exists(Path.Combine(CacheHome(root),"pending.txt"))){
+        Status(root,"update-deferred","更新包已就绪；退出雷神和游戏后自动安装。");
+       }else{
+        bool restart=false;
+        if(ClientRunning(root)){
         deferred=true;
         Status(root,"deferred",DeferredRepairMessage);
         string noticeKey=Hash(Encoding.UTF8.GetBytes(ToolVersion+"|"+stamp));
-        if(MaintenanceNotices&&MarkRepairNotice(root,noticeKey,ref lastRepairNotice))RepairAlert(DeferredRepairMessage,"自动暂停等待修复",false);
-       }else{Status(root,"repairing","检测到文件变化，正在修复插件。");Install(root,false);
+        if(MaintenanceNotices&&MarkRepairNotice(root,noticeKey,ref lastRepairNotice)){
+         bool handled;
+         restart=OfferStartupRepair(root,stamp,out handled);
+         if(!handled&&!restart&&ClientRunning(root))RepairAlert(DeferredRepairMessage,"自动暂停等待修复",false);
+        }
+       }
+       if(!ClientRunning(root)&&RepairStillNeeded(root,stamp)){
+        deferred=false;
+        Status(root,"repairing","检测到文件变化，正在修复插件。");
+        scan.Reset();
+        Install(root,false);
         clientSeen=DateTime.MinValue;validated=false;
         ClearRepairNotice(root,ref lastRepairNotice);
         Status(root,"repaired","插件已自动修复，下次启动雷神即可使用。");
-        RepairAlert("请从桌面“雷神自动暂停”入口启动雷神。","自动暂停已修复",true);
+        if(restart){
+         try{
+          if(CanResumeStartup(root,stamp)&&!NeedsRepair(root)){
+           Launch(root);
+           Status(root,"restarting","已修复插件，正在重新启动雷神。");
+          }else restart=false;
+         }catch{restart=false;}
+        }
+        if(!restart)RepairAlert("请从桌面“雷神自动暂停”入口启动雷神。","自动暂停已修复",true);
+       }
        }}
        else{
         ClearRepairNotice(root,ref lastRepairNotice);
         Status(root,settings.autoRepair?"ready":"repair-disabled",settings.autoRepair?(String.IsNullOrWhiteSpace(settings.feedUrl)?"本地自动修复已开启；尚未配置联网更新源。":"本地自动修复已开启，定期检查签名更新包。"):"自动修复已关闭。");
-        if(ClientRunning(root)){if(clientSeen==DateTime.MinValue)clientSeen=DateTime.UtcNow;if(Healthy(root)){validated=true;RecordCompatible(root);};if(!validated&&DateTime.UtcNow-clientSeen>TimeSpan.FromSeconds(90)){File.WriteAllText(Path.Combine(CacheHome(root),"quarantined.txt"),AdaptationKey(root,Base));File.WriteAllText(Path.Combine(CacheHome(root),"rollback-pending"),"health-check");Alert("插件未通过启动自检。退出雷神后自动回退，请留意当前计费状态。");}}
+        if(ClientRunning(root)){if(clientSeen==DateTime.MinValue)clientSeen=DateTime.UtcNow;if(!validated&&Healthy(root)){RecordCompatible(root);validated=true;}if(!validated&&DateTime.UtcNow-clientSeen>TimeSpan.FromSeconds(90)){File.WriteAllText(Path.Combine(CacheHome(root),"quarantined.txt"),AdaptationKey(root,Base));File.WriteAllText(Path.Combine(CacheHome(root),"rollback-pending"),"health-check");Alert("插件未通过启动自检。退出雷神后自动回退，请留意当前计费状态。");}}
         else{clientSeen=DateTime.MinValue;validated=false;}
        }}
        catch(ClientRestartedException){deferred=true;Status(root,"deferred",DeferredRepairMessage);}

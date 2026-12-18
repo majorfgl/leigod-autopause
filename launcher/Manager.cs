@@ -85,7 +85,7 @@ namespace LeigodAutoPause {
    string root=Normalize(input);ValidateClient(root);Manifest();if(Quarantined(root,Base))throw new Exception("本客户端上的自检已失败，等待文件变化或新版工具。");string previousBundle=InstalledBundle(root);
    var mount=DiscoverMount(root);var profile=Profile(root);string package=mount.PackagePath;byte[] original=mount.Original,beforeMetadata=File.ReadAllBytes(package);
    string cached=MaintenanceEnabled?CacheBundle(root):null;
-   if(InWatch||AutomaticInstall){if(ClientRunning(root)||Process.GetProcessesByName("TslGame").Length>0)throw new ClientRestartedException();}
+   if(InWatch||AutomaticInstall||CheckingLaunch){if(ClientRunning(root)||Process.GetProcessesByName("TslGame").Length>0)throw new ClientRestartedException();}
    else StopClient(root);
    string dir=PluginDir(root);RejectLink(dir);Directory.CreateDirectory(dir);
    var release=VerifyBundle(Base);var rollback=new Dictionary<string,byte[]>();
@@ -94,7 +94,7 @@ namespace LeigodAutoPause {
    var state=new State{Root=root,OriginalPackage=Convert.ToBase64String(original),OriginalHash=mount.OriginalHash,Version=ToolVersion,PackageRelative=profile.packageRelative,NativeRelative=profile.nativeRelative,Fingerprint=profile.fingerprint};
    try{
     foreach(var f in release.files)CopyChecked(Within(Base,f.path),Within(dir,f.path));foreach(string name in new[]{"release.json","release.sig"})CopyChecked(Path.Combine(Base,name),Path.Combine(dir,name));WriteProfile(root,profile);
-    if((InWatch||AutomaticInstall)&&ClientRunning(root))throw new ClientRestartedException();
+    if((InWatch||AutomaticInstall||CheckingLaunch)&&ClientRunning(root))throw new ClientRestartedException();
     var meta=Json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(original));meta["main"]=Path.Combine(dir,@"plugin\bootstrap.cjs");byte[] bytes=new UTF8Encoding(false).GetBytes(Json.Serialize(meta));AtomicWrite(package,bytes);state.MetadataHash=Hash(bytes);File.WriteAllText(StateFile(root),Json.Serialize(state),new UTF8Encoding(false));
     if(ProfileChanged(root))throw new Exception("安装期间客户端文件变化，本次挂载已撤回。");
    }catch{AtomicWrite(package,beforeMetadata);foreach(var f in rollback){try{if(f.Value==null){if(File.Exists(f.Key))File.Delete(f.Key);}else AtomicWrite(f.Key,f.Value);}catch{}}if(launch)Launch(root);throw;}
@@ -117,8 +117,9 @@ namespace LeigodAutoPause {
    if(launch)Launch(root);
   }
   static void Launch(string input){string root=Normalize(input);if(MaintenanceEnabled&&!ClientRunning(root)&&LoadState(root)!=null&&LoadState(root).Version==ToolVersion&&!Quarantined(root,Base)){EnsureHome(root);var profile=Profile(root);AtomicWrite(Path.Combine(CacheHome(root),"launch-trial.json"),Encoding.UTF8.GetBytes(Json.Serialize(new LaunchTrial{startedAt=DateTime.UtcNow.ToString("o"),releaseId=Hash(Path.Combine(Base,"release.json")),fingerprint=profile.fingerprint})));}Process.Start(new ProcessStartInfo(Path.Combine(root,"leigod_launcher.exe")){WorkingDirectory=root,WindowStyle=ProcessWindowStyle.Hidden,UseShellExecute=false,CreateNoWindow=true});}
+  static bool CheckingLaunch=false;
   static void LaunchChecked(string root){
-   try{State state=LoadState(root);if(state!=null&&state.Version!="uninstalled"){if(MaintenanceEnabled)StartGuardian(root,ActiveBundle(root)??Base);if(Quarantined(root,Base))throw new Exception("此更新包未通过启动自检，已停用自动挂载，请等待新版。");ValidateClient(root);Manifest();if(NeedsRepair(root)){if(!Settings(root).autoRepair)throw new Exception("自动修复已关闭，请在管理器中手动修复。");if(ClientRunning(root))throw new Exception("检测到插件需要修复，请退出雷神后重新启动；后台维护也会在退出后处理。");Install(root,false);}}Launch(root);}
+   try{State state=LoadState(root);if(state!=null&&state.Version!="uninstalled"){if(MaintenanceEnabled)StartGuardian(root,ActiveBundle(root)??Base);if(Quarantined(root,Base))throw new Exception("此更新包未通过启动自检，已停用自动挂载，请等待新版。");ValidateClient(root);Manifest();if(NeedsRepair(root)){if(!Settings(root).autoRepair)throw new Exception("自动修复已关闭，请在管理器中手动修复。");if(ClientRunning(root))throw new Exception("检测到插件需要修复，请退出雷神后重新启动；后台维护也会在退出后处理。");CheckingLaunch=true;try{Install(root,false);}finally{CheckingLaunch=false;}}}Launch(root);}
    catch(Exception e){Launch(root);MessageBox.Show("已尝试启动雷神，但自动暂停未能启用。\r\n\r\n"+e.Message,"自动暂停需要检查",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
   }
   static string Discover(){
